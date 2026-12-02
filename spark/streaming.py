@@ -5,6 +5,13 @@ from pyspark.sql.types import *
 
 KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "kafka:19092")
 
+JDBC_URL = "jdbc:postgresql://postgres:5432/vendas"
+JDBC_PROPERTIES = {
+    "user": "admin",
+    "password": "admin",
+    "driver": "org.postgresql.Driver"
+}
+
 spark = (
     SparkSession.builder
     .appName("PedidosKafka")
@@ -94,49 +101,81 @@ motivos_invalidade = concat_ws(
     )
 )
 
-df_classificado = (
-    df_pedidos
-    .withColumn(
-        "motivos_invalidade",
-        motivos_invalidade
+def gravar_postgres(batch_df, batch_id):
+
+    print(f"\nProcessando micro-batch: {batch_id}")
+
+    df_classificado = (
+        batch_df
+        .withColumn(
+            "motivos_invalidade",
+            motivos_invalidade
+        )
+        .withColumn(
+            "status",
+            when(
+                col("motivos_invalidade") == "",
+                lit("VALIDO")
+            ).otherwise(lit("INVALIDO"))
+        )
     )
-    .withColumn(
-        "status",
-        when(
-            col("motivos_invalidade") == "",
-            lit("VALIDO")
-        ).otherwise(lit("INVALIDO"))
+
+    df_gravar = (
+        df_classificado
+        .withColumnRenamed("timestamp", "data_pedido")
+        .select(
+            "pedido_id",
+            "produto_id",
+            "produto",
+            "quantidade",
+            "valor_total",
+            "data_pedido",
+            "motivos_invalidade",
+            "status"
+        )
+        .persist()
     )
-)
 
-df_validos = df_classificado.filter(
-    col("status") == "VALIDO"
-)
+    try:
 
-df_invalidos = df_classificado.filter(
-    col("status") == "INVALIDO"
-)
+        df_validos = df_gravar.filter(
+            col("status") == "VALIDO"
+        )
 
-print("\n========== SCHEMA DOS PEDIDOS ==========\n")
+        df_invalidos = df_gravar.filter(
+            col("status") == "INVALIDO"
+        )
 
-df_classificado.printSchema()
+        df_validos.write.jdbc(
+            url=JDBC_URL,
+            table="pedidos_validos",
+            mode="append",
+            properties=JDBC_PROPERTIES
+        )
 
-query_validos = (
-    df_validos.writeStream
-    .queryName("pedidos_validos")
-    .format("console")
+        df_invalidos.write.jdbc(
+            url=JDBC_URL,
+            table="pedidos_invalidos",
+            mode="append",
+            properties=JDBC_PROPERTIES
+        )
+
+        print(
+            f"Micro-batch {batch_id} processado gravado nos PostgreSQL."
+        )
+
+    finally:
+
+        df_gravar.unpersist()
+
+query = (
+    df_pedidos.writeStream
+    .queryName("pedidos_postgres")
+    .foreachBatch(gravar_postgres)
     .outputMode("append")
-    .option("truncate", "false")
+    .option("checkpointLocation", "checkpoints/pedidos_postgres")
     .start()
 )
 
-query_invalidos = (
-    df_invalidos.writeStream
-    .queryName("pedidos_invalidos")
-    .format("console")
-    .outputMode("append")
-    .option("truncate", "false")
-    .start()
-)
+query.awaitTermination()
 
-spark.streams.awaitAnyTermination()
